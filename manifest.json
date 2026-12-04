@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.geidelguerra.opencode-expense",
+  "name": "OpenCode expense",
+  "version": "1.0.0",
+  "author": "Geidel Guerra",
+  "license": "MIT",
+  "description": "Month-to-date OpenCode spend, budget, and per-model breakdown, plus OpenCode Go rolling, weekly, and monthly limits, in a native Omarchy bar panel.",
+  "kinds": ["bar-widget"],
+  "activation": "on-demand",
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "OpenCode expense",
+    "description": "What OpenCode has cost this month, where it went by model, the monthly budget left, and how much of the Go allowance remains.",
+    "category": "AI",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 120
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 30,
+        "max": 3600,
+        "step": 30,
+        "defaultValue": 120
+      }
+    ]
+  }
+}
