@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-12-05
+### Security
+- Credential discovery is bounded. `auth.json` is read only when it is a small regular file: symlinks are followed, but FIFOs, devices, files over 64 KB, and an inode swapped after stat are rejected without blocking. The credential DB query uses the same progress-handler deadline, and both reads share a 3 s cap.
+- The local SQLite snapshot and its fallback read are bounded by daemon workers, so a stalled database cannot prevent the panel from receiving local data.
+- The collector flushes and closes stdout after emitting its JSON, so the panel sees EOF even if an abandoned daemon worker outlives the run.
+
 ## [1.0.4] - 2026-12-05
 ### Fixed
 - HTTP stages now run in daemon worker threads joined for their stage budget. A resolver stalled in `getaddrinfo` can no longer hold the main flow, and a timed-out stage is abandoned without printing or writing anything.
@@ -44,7 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Configurable refresh interval (30–3600 seconds), plus refresh on open and on demand.
 - Keyboard-driven panel: arrows scroll, `r` refreshes, `Esc` closes.
 
-[Unreleased]: https://github.com/geidelguerra/opencode-expense/compare/v1.0.4...HEAD
+[Unreleased]: https://github.com/geidelguerra/opencode-expense/compare/v1.0.5...HEAD
+[1.0.5]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.5
 [1.0.4]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.4
 [1.0.3]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.3
 [1.0.2]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.2

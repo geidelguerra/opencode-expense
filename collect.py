@@ -16,6 +16,7 @@ import selectors
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -37,6 +38,8 @@ GO_TIMEOUT = 8
 CSV_TIMEOUT = 20
 STATS_TIMEOUT = 20
 STATS_CAP = 8 * 1024 * 1024
+CREDENTIAL_TIMEOUT = 3.0
+AUTH_CAP = 65536
 READ_CHUNK = 65536
 MAX_MODELS = 200
 MAX_CSV_ROWS = 50000
@@ -1014,7 +1017,75 @@ def json_key(blob):
     return None
 
 
-def credential_tokens():
+def read_small_regular_file(path, cap):
+    """Read a small regular JSON file without opening FIFOs or devices.
+
+    os.stat follows symlinks on purpose (dotfile managers use them), but the
+    opened fd must still be the same regular inode and under the byte cap.
+    """
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > cap:
+        raise ValueError("not a small regular file")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or opened.st_size > cap:
+            raise ValueError("not a small regular file")
+        if opened.st_dev != info.st_dev or opened.st_ino != info.st_ino:
+            raise ValueError("file changed before open")
+        chunks = []
+        total = 0
+        while True:
+            left = cap + 1 - total
+            if left <= 0:
+                raise ValueError("file too large")
+            chunk = os.read(fd, left)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise ValueError("file too large")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    data = json.loads(b"".join(chunks).decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    return data
+
+
+def credential_db_token(deadline):
+    con = open_database(deadline)
+    if con is None:
+        return None
+    try:
+        con.set_progress_handler(
+            lambda: 1 if time.monotonic() >= deadline else 0,
+            1000,
+        )
+        row = con.execute(
+            "SELECT value FROM credential"
+            " WHERE integration_id = 'opencode' AND active = 1"
+            " AND length(value) <= ?"
+            " ORDER BY time_updated DESC LIMIT 1",
+            (AUTH_CAP,),
+        ).fetchone()
+        if row and isinstance(row[0], str) and len(row[0]) <= AUTH_CAP:
+            return row[0]
+    except Exception:
+        return None
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+    return None
+
+
+def credential_tokens(deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + CREDENTIAL_TIMEOUT
+    cred_deadline = min(deadline, time.monotonic() + CREDENTIAL_TIMEOUT)
     tokens = []
 
     for name in ("OPENCODE_API_KEY", "OPENCODE_GO_API_KEY"):
@@ -1024,42 +1095,37 @@ def credential_tokens():
 
     # The credential table carries the key new sessions actually use; an old
     # inactive key in auth.json may still be there and answer 401.
-    con = open_database()
-    if con is not None:
+    left = remaining_time(cred_deadline)
+    if left > 0:
         try:
-            row = con.execute(
-                "SELECT value FROM credential"
-                " WHERE integration_id = 'opencode' AND active = 1"
-                " ORDER BY time_updated DESC LIMIT 1"
-            ).fetchone()
-            if row and row[0]:
-                try:
-                    token = json_key(json.loads(row[0]))
-                except Exception:
-                    token = None
-                if token:
-                    tokens.append(token)
+            raw = run_bounded(lambda: credential_db_token(cred_deadline), left)
         except Exception:
-            pass
-        finally:
+            raw = None
+        if isinstance(raw, str) and len(raw) <= AUTH_CAP:
             try:
-                con.close()
+                token = json_key(json.loads(raw))
             except Exception:
-                pass
+                token = None
+            if token:
+                tokens.append(token)
 
     auth_path = os.path.expanduser("~/.local/share/opencode/auth.json")
-    try:
-        with open(auth_path, "r", encoding="utf-8") as handle:
-            auth = json.load(handle)
-        entry = auth.get("opencode")
+    left = remaining_time(cred_deadline)
+    if left > 0:
+        try:
+            auth = run_bounded(
+                lambda: read_small_regular_file(auth_path, AUTH_CAP),
+                min(1.0, left),
+            )
+        except Exception:
+            auth = None
+        entry = auth.get("opencode") if isinstance(auth, dict) else None
         if isinstance(entry, dict):
             for name in ("key", "access"):
                 value = entry.get(name)
                 if isinstance(value, str) and value.strip():
                     tokens.append(value.strip())
                     break
-    except Exception:
-        pass
 
     unique = []
     for token in tokens:
@@ -1289,9 +1355,18 @@ def main():
     # Snapshot local data before any risky network. The DB read is bounded and
     # gives the panel something real even if DNS or a stage stalls entirely.
     snapshot_deadline = min(deadline, time.monotonic() + 5.0)
-    local_snapshot = from_database(snapshot_deadline)
+    local_snapshot = None
+    left = remaining_time(snapshot_deadline)
+    if left > 0:
+        try:
+            local_snapshot = run_bounded(
+                lambda: from_database(snapshot_deadline),
+                left,
+            )
+        except Exception:
+            local_snapshot = None
 
-    tokens = credential_tokens()
+    tokens = credential_tokens(deadline)
 
     # Go limits first: the Console month and budget can each spend many
     # seconds, and must not starve them out of the shared deadline.
@@ -1315,7 +1390,13 @@ def main():
             if collected is None:
                 collected = local_snapshot
                 if collected is None and remaining_time(deadline) > 0:
-                    collected = from_database(deadline)
+                    try:
+                        collected = run_bounded(
+                            lambda: from_database(deadline),
+                            remaining_time(deadline),
+                        )
+                    except Exception:
+                        collected = None
 
     models_error = ""
     if collected is not None:
@@ -1373,4 +1454,19 @@ if __name__ == "__main__":
                 }
             )
         except Exception:
-            sys.exit(0)
+            pass
+    finally:
+        # Close the pipe after the JSON is flushed so StdioCollector sees EOF
+        # even if an abandoned daemon worker keeps the process alive.
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        try:
+            os.close(1)
+        except Exception:
+            pass
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except Exception:
+            pass
