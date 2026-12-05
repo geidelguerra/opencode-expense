@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.geidelguerra.opencode-expense",
   "name": "OpenCode expense",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "author": "Geidel Guerra",
   "license": "MIT",
   "description": "Month-to-date OpenCode spend, budget, and per-model breakdown, plus OpenCode Go rolling, weekly, and monthly limits, in a native Omarchy bar panel.",

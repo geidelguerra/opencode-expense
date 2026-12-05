@@ -18,6 +18,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -97,41 +98,6 @@ class StageTimeout(Exception):
     """A stage exceeded its wall-clock slice."""
 
 
-def _stage_alarm(signum, frame):
-    raise StageTimeout("stage deadline exceeded")
-
-
-class stage_deadline:
-    """Interrupt any blocking operation with a real-time interval timer.
-
-    urllib's socket timeout is per recv and resets with every byte, so it
-    cannot enforce a wall-clock limit on its own. SIGALRM interrupts connect,
-    TLS, header parsing, redirect hops, and body reads alike. Caveat: glibc
-    may not let a signal preempt getaddrinfo, so DNS is resolver-bounded; the
-    global deadline still refuses to start the next stage once time is gone.
-    """
-
-    def __init__(self, seconds):
-        self.seconds = max(0.001, float(seconds))
-        self.previous_handler = None
-        self.previous_timer = None
-
-    def __enter__(self):
-        self.previous_handler = signal.getsignal(signal.SIGALRM)
-        signal.signal(signal.SIGALRM, _stage_alarm)
-        self.previous_timer = signal.setitimer(signal.ITIMER_REAL, self.seconds)
-        return self
-
-    def __exit__(self, exc_type, exc, traceback):
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, self.previous_handler)
-        if self.previous_timer is not None:
-            delay, interval = self.previous_timer
-            if delay > 0 or interval > 0:
-                signal.setitimer(signal.ITIMER_REAL, delay, interval)
-        return False
-
-
 def remaining_time(deadline):
     return deadline - time.monotonic()
 
@@ -143,10 +109,35 @@ def stage_budget(deadline, timeout):
     return min(float(timeout), left)
 
 
+def run_bounded(operation, timeout):
+    """Run one operation in a daemon thread and join it for the timeout.
+
+    A resolver blocked in getaddrinfo cannot be interrupted reliably, so it
+    must not run on the main thread. On timeout the thread is abandoned; it
+    is a daemon, holds no shared state, and cannot print or write output.
+    """
+    box = {"done": False, "value": None, "error": None}
+    def worker():
+        try:
+            box["value"] = operation()
+        except BaseException as error:
+            box["error"] = error
+        finally:
+            box["done"] = True
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(max(0.0, float(timeout)))
+    if not box["done"]:
+        raise StageTimeout("stage deadline exceeded")
+    if box["error"] is not None:
+        raise box["error"]
+    return box["value"]
+
+
 def read_capped(response, cap, deadline):
     """Read chunks under a byte cap, checking the deadline between reads.
 
-    The caller's stage_deadline itimer is what stops a single blocked read.
+    The caller's daemon-worker join is what stops a single blocked read.
     """
     chunks = []
     total = 0
@@ -399,6 +390,22 @@ def other_models_group(month_cost, month_tokens, month_requests, models):
     }
 
 
+def month_has_data(collected):
+    if not isinstance(collected, dict):
+        return False
+    month = collected.get("month")
+    if not isinstance(month, dict):
+        return False
+    tokens = month.get("tokens")
+    if not isinstance(tokens, dict):
+        tokens = {}
+    for value in (month.get("cost"), month.get("requests"), tokens.get("total")):
+        number = as_number(value)
+        if number is not None and number > 0:
+            return True
+    return False
+
+
 def normalize_model(entry):
     if not isinstance(entry, dict):
         return None
@@ -549,9 +556,9 @@ def next_month_start_iso():
 def console_request(tokens, url, cap, timeout, as_json, deadline=None):
     """GET a Console endpoint with the first key that answers.
 
-    A stale key gets the next one; any other failure stops. The whole HTTP
-    operation runs under one real-time itimer and a strict byte cap, so DNS,
-    connect, TLS, headers, redirects, and a trickled body are all bounded.
+    A stale key gets the next one; any other failure stops. Each attempt runs
+    in a daemon worker joined for the stage budget, so DNS, connect, TLS,
+    headers, redirects, and a trickled body cannot hold the main flow.
     """
     if not allowed_url(url):
         return None
@@ -573,10 +580,12 @@ def console_request(tokens, url, cap, timeout, as_json, deadline=None):
                 "Accept": "application/json" if as_json else "text/csv, text/plain, */*",
             },
         )
+        def fetch():
+            with OPENER.open(request, timeout=budget) as response:
+                return read_capped(response, cap, stage_end)
+
         try:
-            with stage_deadline(budget):
-                with OPENER.open(request, timeout=budget) as response:
-                    body = read_capped(response, cap, stage_end)
+            body = run_bounded(fetch, budget)
         except urllib.error.HTTPError as error:
             if error.code in (401, 403, 404) or 500 <= error.code < 600:
                 continue
@@ -1084,9 +1093,11 @@ def fetch_go(token, deadline=None):
             "Accept": "application/json",
         },
     )
-    with stage_deadline(budget):
+    def fetch():
         with OPENER.open(request, timeout=budget) as response:
-            body = read_capped(response, GO_CAP, stage_end)
+            return read_capped(response, GO_CAP, stage_end)
+
+    body = run_bounded(fetch, budget)
     try:
         payload = json.loads(body)
     except Exception:
@@ -1274,6 +1285,12 @@ def collect_go(tokens, deadline=None):
 def main():
     deadline = time.monotonic() + GLOBAL_TIMEOUT
     install_signal_handlers()
+
+    # Snapshot local data before any risky network. The DB read is bounded and
+    # gives the panel something real even if DNS or a stage stalls entirely.
+    snapshot_deadline = min(deadline, time.monotonic() + 5.0)
+    local_snapshot = from_database(snapshot_deadline)
+
     tokens = credential_tokens()
 
     # Go limits first: the Console month and budget can each spend many
@@ -1288,10 +1305,17 @@ def main():
     if not force_local and remaining_time(deadline) > 0:
         collected = collect_console_month(tokens, deadline)
     source = "console" if collected is not None else "local"
-    if collected is None and remaining_time(deadline) > 0:
-        collected = from_stats(deadline)
-        if collected is None and remaining_time(deadline) > 0:
-            collected = from_database(deadline)
+
+    if collected is None:
+        if month_has_data(local_snapshot):
+            collected = local_snapshot
+        else:
+            if remaining_time(deadline) > 0:
+                collected = from_stats(deadline)
+            if collected is None:
+                collected = local_snapshot
+                if collected is None and remaining_time(deadline) > 0:
+                    collected = from_database(deadline)
 
     models_error = ""
     if collected is not None:

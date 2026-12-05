@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-05
+### Fixed
+- HTTP stages now run in daemon worker threads joined for their stage budget. A resolver stalled in `getaddrinfo` can no longer hold the main flow, and a timed-out stage is abandoned without printing or writing anything.
+- The collector takes a bounded local SQLite snapshot before Go, Console, or budget requests, so the panel receives local data even when every network stage stalls.
+- Go limits still run first, now safely bounded by the worker join and the shared 45 s deadline.
+
 ## [1.0.3] - 2026-12-05
 ### Fixed
 - Corrected the 1.0.2 deadline claim: the real-time timer interrupts connect, TLS, header parsing, redirect hops, and body reads, while DNS remains resolver-bounded.
@@ -38,7 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Configurable refresh interval (30–3600 seconds), plus refresh on open and on demand.
 - Keyboard-driven panel: arrows scroll, `r` refreshes, `Esc` closes.
 
-[Unreleased]: https://github.com/geidelguerra/opencode-expense/compare/v1.0.3...HEAD
+[Unreleased]: https://github.com/geidelguerra/opencode-expense/compare/v1.0.4...HEAD
+[1.0.4]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.4
 [1.0.3]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.3
 [1.0.2]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.2
 [1.0.1]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.1
