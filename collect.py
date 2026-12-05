@@ -43,6 +43,10 @@ AUTH_CAP = 65536
 READ_CHUNK = 65536
 MAX_MODELS = 200
 MAX_CSV_ROWS = 50000
+MODEL_RAW_CAP = 2048
+MODEL_FIELD_CAP = 128
+REPORT_CAP = 1048576
+META_FIELD_CAP = 64
 GLOBAL_TIMEOUT = 45
 DEADLINE_ERROR = "Collector deadline reached"
 ALLOWED_SCHEME = "https"
@@ -269,9 +273,78 @@ def month_label():
     return "%s %d" % (calendar.month_name[today.month], today.year)
 
 
-def emit(payload):
-    sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n")
+def serialize(payload):
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+
+def emit_text(text):
+    sys.stdout.write(text + "\n")
     sys.stdout.flush()
+
+
+def emit(payload):
+    emit_text(serialize(payload))
+
+
+def bounded_report(payload):
+    """Serialize the report, degrading it until it fits the byte cap."""
+    text = serialize(payload)
+    if len(text.encode("utf-8")) <= REPORT_CAP:
+        return text
+
+    original_models = payload.get("models")
+    if not isinstance(original_models, list):
+        original_models = []
+    original_total = payload.get("modelsTotal")
+    if not isinstance(original_total, (int, float)) or original_total <= 0:
+        original_total = len(original_models)
+
+    month = payload.get("month") if isinstance(payload.get("month"), dict) else {}
+    month_tokens = month.get("tokens") if isinstance(month.get("tokens"), dict) else {}
+    kept = sort_models([
+        item for item in original_models
+        if isinstance(item, dict) and item.get("id") != "Other models"
+    ])[:12]
+    other = other_models_group(
+        as_number(month.get("cost")) or 0,
+        month_tokens,
+        as_number(month.get("requests")) or 0,
+        kept,
+    )
+    if other is not None:
+        kept.append(other)
+    payload["models"] = kept
+    payload["modelsTotal"] = original_total
+    payload["modelsError"] = "Model breakdown truncated"
+    text = serialize(payload)
+    if len(text.encode("utf-8")) <= REPORT_CAP:
+        return text
+
+    payload["models"] = []
+    payload["modelsError"] = "Model breakdown unavailable"
+    payload.pop("modelsTotal", None)
+    text = serialize(payload)
+    if len(text.encode("utf-8")) <= REPORT_CAP:
+        return text
+
+    payload["budget"] = None
+    payload["budgetError"] = "Budget unavailable"
+    text = serialize(payload)
+    if len(text.encode("utf-8")) <= REPORT_CAP:
+        return text
+
+    return serialize({
+        "ok": False,
+        "updatedAt": int(time.time() * 1000),
+        "source": "local",
+        "month": empty_month(month_label()),
+        "models": [],
+        "modelsError": "",
+        "budget": None,
+        "budgetError": "",
+        "go": None,
+        "goError": "Go limits unavailable",
+    })
 
 
 def token_dict(inp, out, reasoning, cache_read, cache_write):
@@ -409,6 +482,26 @@ def month_has_data(collected):
     return False
 
 
+def cap_label(value, limit=MODEL_FIELD_CAP):
+    """A short, single-line model label.
+
+    Only the retained prefix is scanned for control characters, so a huge
+    upstream string is never copied or cleaned in full.
+    """
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    truncated = len(text) > limit
+    if truncated:
+        text = text[:limit - 1]
+    cleaned = "".join(
+        " " if (ord(char) < 0x20 or 0x7f <= ord(char) <= 0x9f
+                or ord(char) in (0x2028, 0x2029)) else char
+        for char in text
+    )
+    return cleaned + ("…" if truncated else "")
+
+
 def normalize_model(entry):
     if not isinstance(entry, dict):
         return None
@@ -416,12 +509,9 @@ def normalize_model(entry):
     if not isinstance(model, dict):
         model = {}
 
-    model_id = model.get("id")
-    model_id = model_id.strip() if isinstance(model_id, str) else ""
-    provider = model.get("providerID")
-    provider = provider.strip() if isinstance(provider, str) else ""
-    variant = model.get("variant")
-    variant = variant.strip() if isinstance(variant, str) and variant.strip() else "default"
+    model_id = cap_label(model.get("id"))
+    provider = cap_label(model.get("providerID"))
+    variant = cap_label(model.get("variant")) or "default"
 
     steps = as_count(entry.get("steps"))
     return {
@@ -436,27 +526,26 @@ def normalize_model(entry):
 
 
 def parse_model_value(raw):
-    data = raw
-    if isinstance(raw, str):
-        text = raw.strip()
-        try:
-            data = json.loads(text)
-        except Exception:
-            data = text
+    if not isinstance(raw, str) or len(raw) > MODEL_RAW_CAP:
+        return "unknown", "", "default"
+
+    text = raw.strip()
+    try:
+        data = json.loads(text)
+    except Exception:
+        data = text
 
     if isinstance(data, dict):
-        model_id = data.get("id")
-        model_id = model_id.strip() if isinstance(model_id, str) else ""
+        model_id = cap_label(data.get("id"))
         provider = data.get("providerID")
         if not isinstance(provider, str):
             provider = data.get("provider")
-        provider = provider.strip() if isinstance(provider, str) else ""
-        variant = data.get("variant")
-        variant = variant.strip() if isinstance(variant, str) and variant.strip() else "default"
+        provider = cap_label(provider)
+        variant = cap_label(data.get("variant")) or "default"
         return model_id if model_id else "unknown", provider, variant
 
     if isinstance(data, str) and data.strip():
-        return data.strip(), "", "default"
+        return cap_label(data) or "unknown", "", "default"
     return "unknown", "", "default"
 
 
@@ -620,8 +709,8 @@ def normalize_console_usage(payload):
     if cost < 0 or requests < 0 or total_tokens < 0:
         return None
 
-    as_of = payload.get("asOf") if isinstance(payload.get("asOf"), str) else ""
-    starts_at = payload.get("startsAt") if isinstance(payload.get("startsAt"), str) else ""
+    as_of = cap_label(payload.get("asOf"), META_FIELD_CAP)
+    starts_at = cap_label(payload.get("startsAt"), META_FIELD_CAP)
     start_day = starts_at[:10] if len(starts_at) >= 10 else utc_first_of_month_day()
 
     tokens = token_dict(0, 0, 0, 0, 0)
@@ -640,8 +729,8 @@ def _console_row(row, start_day):
     day = row.get("day") or ""
     if day < start_day:
         return None
-    provider = row.get("provider") or ""
-    model = row.get("model") or "unknown"
+    provider = cap_label(row.get("provider") or "")
+    model = cap_label(row.get("model") or "unknown") or "unknown"
     requests = int(as_number(row.get("requests")) or 0)
     counts = [
         int(as_number(row.get("input_tokens")) or 0),
@@ -691,57 +780,62 @@ def aggregate_console_csv(text, start_day):
     if not isinstance(text, str) or text.strip() == "":
         return None
 
-    reader = csv.DictReader(io.StringIO(text))
     required = {
         "day", "provider", "model", "requests", "input_tokens", "output_tokens",
         "cache_read_tokens", "cache_write_5m_tokens", "cache_write_1h_tokens", "cost_usd",
     }
-    if not reader.fieldnames or not required.issubset(set(reader.fieldnames)):
-        return None
-
     costs = {}
     totals = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
     row_count = 0
     truncated_rows = False
-    for row in reader:
-        row_count += 1
-        if row_count > MAX_CSV_ROWS:
-            truncated_rows = True
-            break
-        parsed = _console_row(row, start_day)
-        if parsed is None:
-            continue
-        key, requests, counts, cost = parsed
-        costs[key] = costs.get(key, 0.0) + cost
-        totals["input"] += counts[0]
-        totals["output"] += counts[1]
-        totals["cacheRead"] += counts[2]
-        totals["cacheWrite"] += counts[3]
+    try:
+        reader = csv.DictReader(io.StringIO(text))
+        if not reader.fieldnames or not required.issubset(set(reader.fieldnames)):
+            return None
+        for row in reader:
+            row_count += 1
+            if row_count > MAX_CSV_ROWS:
+                truncated_rows = True
+                break
+            parsed = _console_row(row, start_day)
+            if parsed is None:
+                continue
+            key, requests, counts, cost = parsed
+            costs[key] = costs.get(key, 0.0) + cost
+            totals["input"] += counts[0]
+            totals["output"] += counts[1]
+            totals["cacheRead"] += counts[2]
+            totals["cacheWrite"] += counts[3]
+    except csv.Error:
+        return None
 
     ordered = sorted(costs, key=lambda key: (-costs[key], key))
     top_keys = set(ordered[:MAX_MODELS])
     groups = {}
     other = None
     row_count = 0
-    for row in csv.DictReader(io.StringIO(text)):
-        row_count += 1
-        if row_count > MAX_CSV_ROWS:
-            break
-        parsed = _console_row(row, start_day)
-        if parsed is None:
-            continue
-        key, requests, counts, cost = parsed
-        if key in top_keys:
-            group = groups.get(key)
-            if group is None:
-                group = _new_group(key[1], key[0])
-                groups[key] = group
-        else:
-            group = other
-            if group is None:
-                group = _new_group("Other models", "")
-                other = group
-        _add_row(group, requests, counts, cost)
+    try:
+        for row in csv.DictReader(io.StringIO(text)):
+            row_count += 1
+            if row_count > MAX_CSV_ROWS:
+                break
+            parsed = _console_row(row, start_day)
+            if parsed is None:
+                continue
+            key, requests, counts, cost = parsed
+            if key in top_keys:
+                group = groups.get(key)
+                if group is None:
+                    group = _new_group(key[1], key[0])
+                    groups[key] = group
+            else:
+                group = other
+                if group is None:
+                    group = _new_group("Other models", "")
+                    other = group
+            _add_row(group, requests, counts, cost)
+    except csv.Error:
+        return None
 
     models = list(groups.values())
     if other is not None:
@@ -879,13 +973,15 @@ def models_from_database(con, table, start):
         return []
     try:
         rows = con.execute(
-            "SELECT model, COALESCE(SUM(cost), 0),"
+            "SELECT CASE WHEN length(CAST(model AS BLOB)) <= ? THEN model END,"
+            " COALESCE(SUM(cost), 0),"
             " COALESCE(SUM(tokens_input), 0), COALESCE(SUM(tokens_output), 0),"
             " COALESCE(SUM(tokens_reasoning), 0), COALESCE(SUM(tokens_cache_read), 0),"
             " COALESCE(SUM(tokens_cache_write), 0), COUNT(*)"
-            " FROM %s WHERE time_created >= ? GROUP BY model"
+            " FROM %s WHERE time_created >= ?"
+            " GROUP BY CASE WHEN length(CAST(model AS BLOB)) <= ? THEN model END"
             " ORDER BY SUM(cost) DESC LIMIT ?" % table,
-            (start, MAX_MODELS),
+            (MODEL_RAW_CAP, start, MODEL_RAW_CAP, MAX_MODELS),
         ).fetchall()
     except Exception:
         return []
@@ -1066,7 +1162,7 @@ def credential_db_token(deadline):
         row = con.execute(
             "SELECT value FROM credential"
             " WHERE integration_id = 'opencode' AND active = 1"
-            " AND length(value) <= ?"
+            " AND length(CAST(value AS BLOB)) <= ?"
             " ORDER BY time_updated DESC LIMIT 1",
             (AUTH_CAP,),
         ).fetchone()
@@ -1245,19 +1341,15 @@ def choose_budget(payload):
     resets_at = chosen.get("resetsAt")
     if not isinstance(resets_at, str):
         resets_at = ""
-    models = chosen.get("models")
-    if not isinstance(models, list):
-        models = []
-
     return {
         "limit": limit,
         "spent": spent,
         "remaining": max(0.0, limit - spent),
-        "resetsAt": resets_at,
-        "scope": chosen.get("scope") if isinstance(chosen.get("scope"), str) else "",
-        "per": chosen.get("per") if isinstance(chosen.get("per"), str) else "",
-        "coverage": chosen.get("coverage") if isinstance(chosen.get("coverage"), str) else "",
-        "models": models,
+        "resetsAt": cap_label(resets_at, META_FIELD_CAP),
+        "scope": cap_label(chosen.get("scope"), META_FIELD_CAP),
+        "per": cap_label(chosen.get("per"), META_FIELD_CAP),
+        "coverage": cap_label(chosen.get("coverage"), META_FIELD_CAP),
+        "models": [],
     }
 
 
@@ -1430,7 +1522,7 @@ def main():
     }
     if models_total > 0:
         payload["modelsTotal"] = models_total
-    emit(payload)
+    emit_text(bounded_report(payload))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-05
+### Security
+- Model identifiers from SQLite, `opencode stats`, and the Console CSV are capped at 2 KB raw and 128 characters per field, with control characters removed. Oversized DB values group under `unknown` using a BLOB-length check that an early NUL cannot bypass.
+- The emitted JSON is capped at 1 MiB. Oversized reports degrade in order: top 12 models plus a rebuilt `Other models` row, then no models, then no budget, then the last-resort shape, keeping totals reconciled where models remain.
+- CSV field errors now degrade to `Model breakdown unavailable` instead of collapsing the report, and the panel refuses to parse more than 2 MiB of collector text.
+
 ## [1.0.5] - 2026-12-05
 ### Security
 - Credential discovery is bounded. `auth.json` is read only when it is a small regular file: symlinks are followed, but FIFOs, devices, files over 64 KB, and an inode swapped after stat are rejected without blocking. The credential DB query uses the same progress-handler deadline, and both reads share a 3 s cap.
@@ -50,7 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Configurable refresh interval (30–3600 seconds), plus refresh on open and on demand.
 - Keyboard-driven panel: arrows scroll, `r` refreshes, `Esc` closes.
 
-[Unreleased]: https://github.com/geidelguerra/opencode-expense/compare/v1.0.5...HEAD
+[Unreleased]: https://github.com/geidelguerra/opencode-expense/compare/v1.0.6...HEAD
+[1.0.6]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.6
 [1.0.5]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.5
 [1.0.4]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.4
 [1.0.3]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.3

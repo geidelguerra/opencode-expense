@@ -26,6 +26,9 @@ Panel {
 
   readonly property string pluginDir: decodeURIComponent(Qt.resolvedUrl(".").toString().replace(/^file:\/\//, ""))
   readonly property string collectorPath: pluginDir + "/collect.py"
+  // Hard ceiling before JSON.parse; the collector's own report cap is the
+  // real protection.
+  readonly property int panelTextCap: 2097152
 
   Commons.Translations {
     id: strings
@@ -343,9 +346,16 @@ Panel {
   }
 
   function applyData(text) {
+    var output = String(text || "")
+    if (output.length > root.panelTextCap) {
+      root.loadError = strings.t("loadFailed")
+      root.lastRunParsed = false
+      root.loading = false
+      return
+    }
     var parsed = null
     try {
-      parsed = JSON.parse(String(text || ""))
+      parsed = JSON.parse(output)
     } catch (error) {
       parsed = null
     }
