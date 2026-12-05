@@ -106,7 +106,9 @@ class stage_deadline:
 
     urllib's socket timeout is per recv and resets with every byte, so it
     cannot enforce a wall-clock limit on its own. SIGALRM interrupts connect,
-    TLS, header parsing, redirect hops, and body reads alike.
+    TLS, header parsing, redirect hops, and body reads alike. Caveat: glibc
+    may not let a signal preempt getaddrinfo, so DNS is resolver-bounded; the
+    global deadline still refuses to start the next stage once time is gone.
     """
 
     def __init__(self, seconds):
@@ -352,6 +354,51 @@ def sort_models(models):
     return sorted(models, key=lambda item: (-item["cost"], -item["tokens"]["total"]))
 
 
+def other_models_group(month_cost, month_tokens, month_requests, models):
+    """A row holding whatever the listed models do not account for.
+
+    Recomputed from the month aggregate rather than from the discarded tail,
+    so the panel's Total row always reconciles with the headline.
+    """
+    used_cost = 0.0
+    used_requests = 0
+    used = {"input": 0, "output": 0, "reasoning": 0, "cacheRead": 0, "cacheWrite": 0}
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        used_cost += as_cost(item.get("cost"))
+        used_requests += int(as_number(item.get("requests")) or 0)
+        tokens = item.get("tokens")
+        if not isinstance(tokens, dict):
+            continue
+        for key in used:
+            used[key] += int(as_number(tokens.get(key)) or 0)
+
+    cost = max(0.0, float(month_cost) - used_cost)
+    requests = max(0, int(month_requests) - used_requests)
+    counts = {}
+    for key in used:
+        value = month_tokens.get(key) if isinstance(month_tokens, dict) else 0
+        counts[key] = max(0, int(as_number(value) or 0) - used[key])
+    if cost <= 1e-9 and requests == 0 and not any(counts.values()):
+        return None
+    return {
+        "id": "Other models",
+        "provider": "",
+        "variant": "",
+        "steps": requests,
+        "requests": requests,
+        "cost": cost,
+        "tokens": token_dict(
+            counts["input"],
+            counts["output"],
+            counts["reasoning"],
+            counts["cacheRead"],
+            counts["cacheWrite"],
+        ),
+    }
+
+
 def normalize_model(entry):
     if not isinstance(entry, dict):
         return None
@@ -438,12 +485,17 @@ def parse_stats(payload):
             if normalized is not None:
                 normalized_models.append(normalized)
 
-    models_total = len(normalized_models)
     models = sort_models(normalized_models)[:MAX_MODELS]
 
     requests = as_count(payload.get("steps"))
     if requests is None:
         requests = sum(item["requests"] for item in normalized_models)
+
+    other = None
+    if len(normalized_models) > len(models):
+        other = other_models_group(float(cost), token_dict(*counts), requests, models)
+        if other is not None:
+            models.append(other)
 
     as_of = ""
     stats_range = payload.get("range")
@@ -463,8 +515,8 @@ def parse_stats(payload):
         },
         "models": models,
     }
-    if models_total > len(models):
-        collected["modelsTotal"] = models_total
+    if other is not None:
+        collected["modelsTotal"] = len(models)
     return collected
 
 
@@ -711,20 +763,23 @@ def collect_console_month(tokens, deadline=None):
                             else "Model breakdown unavailable")
         else:
             models, totals, models_total, truncated_rows = aggregated
-            month["tokens"]["input"] = totals["input"]
-            month["tokens"]["output"] = totals["output"]
-            month["tokens"]["reasoning"] = 0
-            month["tokens"]["cacheRead"] = totals["cacheRead"]
-            month["tokens"]["cacheWrite"] = totals["cacheWrite"]
-            if month["tokens"]["total"] <= 0:
-                month["tokens"]["total"] = (totals["input"] + totals["output"]
-                                            + totals["cacheRead"] + totals["cacheWrite"])
             if truncated_rows:
+                # The split would only cover the rows we managed to read;
+                # keep the activity endpoint's authoritative totals instead.
                 models_error = "Model breakdown truncated"
+            else:
+                month["tokens"]["input"] = totals["input"]
+                month["tokens"]["output"] = totals["output"]
+                month["tokens"]["reasoning"] = 0
+                month["tokens"]["cacheRead"] = totals["cacheRead"]
+                month["tokens"]["cacheWrite"] = totals["cacheWrite"]
+                if month["tokens"]["total"] <= 0:
+                    month["tokens"]["total"] = (totals["input"] + totals["output"]
+                                                + totals["cacheRead"] + totals["cacheWrite"])
 
     collected = {"month": month, "models": models, "modelsError": models_error}
     if models_total > len(models) and not truncated_rows:
-        collected["modelsTotal"] = models_total
+        collected["modelsTotal"] = len(models)
     return collected
 
 
@@ -911,17 +966,23 @@ def from_database(deadline=None):
                 continue
             cost = float(row[1] or 0)
             counts = [int(value or 0) for value in row[2:7]]
+            month_tokens = token_dict(*counts)
             model_rows = models_from_database(con, table, start)
+            other = other_models_group(cost, month_tokens, int(row[0]), model_rows)
+            if other is not None:
+                model_rows.append(other)
             collected = {
                 "month": {
                     "label": month_label(),
                     "cost": cost,
                     "requests": int(row[0]),
                     "asOf": utc_now_iso(),
-                    "tokens": token_dict(*counts),
+                    "tokens": month_tokens,
                 },
                 "models": model_rows,
             }
+            if other is not None:
+                collected["modelsTotal"] = len(model_rows)
             if remaining_time(deadline) <= 0:
                 collected["modelsError"] = DEADLINE_ERROR
             return collected
@@ -1215,6 +1276,10 @@ def main():
     install_signal_handlers()
     tokens = credential_tokens()
 
+    # Go limits first: the Console month and budget can each spend many
+    # seconds, and must not starve them out of the shared deadline.
+    go, go_error = collect_go(tokens, deadline)
+
     # The Console's own month is authoritative; the local files only stand in
     # when it cannot be reached at all. OPENCODE_EXPENSE_SOURCE=local is a
     # testing hook that skips the Console month.
@@ -1245,7 +1310,6 @@ def main():
         models_total = collected.get("modelsTotal", 0)
 
     budget, budget_error = collect_budget(tokens, deadline)
-    go, go_error = collect_go(tokens, deadline)
 
     payload = {
         "ok": ok,
@@ -1259,7 +1323,7 @@ def main():
         "go": go,
         "goError": go_error,
     }
-    if models_total > len(models):
+    if models_total > 0:
         payload["modelsTotal"] = models_total
     emit(payload)
 

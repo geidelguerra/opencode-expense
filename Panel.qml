@@ -84,6 +84,8 @@ Panel {
   readonly property string goError: root.report && typeof root.report.goError === "string" ? root.report.goError : ""
 
   readonly property var models: root.report && Array.isArray(root.report.models) ? root.report.models : []
+  readonly property string modelsError: root.report && typeof root.report.modelsError === "string"
+    ? root.report.modelsError : ""
   // Sorted here as well as in the collector, so an older record still reads
   // in the order the money went.
   readonly property var sortedModels: {
@@ -886,6 +888,17 @@ Panel {
                 font.bold: true
                 horizontalAlignment: Text.AlignRight
               }
+            }
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              visible: root.modelsError !== ""
+              text: root.modelsError
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              elide: Text.ElideRight
             }
           }
 

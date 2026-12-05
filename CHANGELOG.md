@@ -6,9 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-05
+### Fixed
+- Corrected the 1.0.2 deadline claim: the real-time timer interrupts connect, TLS, header parsing, redirect hops, and body reads, while DNS remains resolver-bounded.
+- `opencode stats` and the SQLite fallback keep the top 200 models by cost and add an `Other models` row for the remainder, so the panel's Total row reconciles with the month.
+- A truncated Console CSV no longer replaces the activity-usage token split with partial sums, and reports `Model breakdown truncated`.
+- The panel now shows the collector's `modelsError` beneath the model table when a breakdown is truncated or unavailable.
+- Go limits are fetched before the Console month and budget, so a slow Console cannot starve them out of the shared deadline.
+
 ## [1.0.2] - 2026-12-05
 ### Security
-- HTTP stages now run under a real-time interval timer that interrupts DNS, connect, TLS, header parsing, redirect hops, and body reads, backed by a 45 s global collector budget; a body trickled at one byte per socket timeout can no longer outlive its stage.
+- HTTP stages now run under a real-time interval timer that interrupts connect, TLS, header parsing, redirect hops, and body reads, backed by a 45 s global collector budget; DNS remains resolver-bounded. A body trickled at one byte per socket timeout can no longer outlive its stage.
 - `opencode stats` runs in its own session, is capped at 8 MB and 20 s, and its whole process group is killed on timeout or overflow. A SIGTERM from the panel watchdog also cleans up that group, so npm wrappers cannot orphan Node.
 - The panel watchdog counts one-second ticks instead of wall-clock time, escalates from SIGTERM to SIGKILL, and is aligned with the collector's 45 s budget.
 - Model lists keep the top 200 by cost (SQL top-200 for the database, two-pass top-200 for CSV with an exact "Other models" remainder), truncation counts are truthful, and a CSV row-cap hit is reported instead of silently corrupting totals.
@@ -30,7 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Configurable refresh interval (30–3600 seconds), plus refresh on open and on demand.
 - Keyboard-driven panel: arrows scroll, `r` refreshes, `Esc` closes.
 
-[Unreleased]: https://github.com/geidelguerra/opencode-expense/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/geidelguerra/opencode-expense/compare/v1.0.3...HEAD
+[1.0.3]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.3
 [1.0.2]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.2
 [1.0.1]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.1
 [1.0.0]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.0
