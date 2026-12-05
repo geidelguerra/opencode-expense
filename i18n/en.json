@@ -46,6 +46,7 @@
   "durationNow": "now",
   "loadFailed": "Could not read OpenCode spend",
   "collectorFailed": "Collector failed; showing the last reading",
+  "collectorTimeout": "Collector timed out; showing the last reading",
   "cacheReadHeader": "Cache Read",
   "cacheWriteHeader": "Cache Write",
   "consoleSource": "Console",

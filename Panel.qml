@@ -40,6 +40,9 @@ Panel {
   // updatedAt from the collector, in milliseconds since the epoch.
   property double lastUpdatedAt: 0
   property bool lastRunParsed: false
+  // Wall clock for the watchdog, so a hung collector cannot skip refreshes.
+  property double collectorStartedAt: 0
+  property bool collectorTimedOut: false
 
   readonly property var month: root.report && typeof root.report.month === "object" && root.report.month !== null
     ? root.report.month : null
@@ -95,7 +98,12 @@ Panel {
     return list
   }
   readonly property var visibleModels: root.sortedModels.slice(0, 12)
-  readonly property int hiddenModelCount: Math.max(0, root.sortedModels.length - 12)
+  // The collector may cap its list; prefer its truthful total when present.
+  readonly property int totalModelCount: {
+    var reported = root.report ? root.num(root.report.modelsTotal) : 0
+    return Math.max(root.sortedModels.length, reported)
+  }
+  readonly property int hiddenModelCount: Math.max(0, root.totalModelCount - 12)
 
   readonly property real modelRequestsCol: Style.space(62)
   readonly property real modelInputCol: Style.space(58)
@@ -326,6 +334,8 @@ Panel {
     if (collector.running) return
     root.loading = true
     root.lastRunParsed = false
+    root.collectorTimedOut = false
+    root.collectorStartedAt = Date.now()
     collector.running = true
   }
 
@@ -340,7 +350,7 @@ Panel {
         || !parsed.month || typeof parsed.month !== "object" || Array.isArray(parsed.month)
         || !parsed.month.tokens || typeof parsed.month.tokens !== "object"
         || Array.isArray(parsed.month.tokens)) {
-      root.loadError = strings.t("loadFailed")
+      root.loadError = root.collectorTimedOut ? strings.t("collectorTimeout") : strings.t("loadFailed")
       root.lastRunParsed = false
       root.loading = false
       return
@@ -392,8 +402,40 @@ Panel {
     }
     onExited: function(exitCode) {
       root.loading = false
+      root.collectorStartedAt = 0
+      collectKillTimer.stop()
       if (exitCode !== 0 && !root.lastRunParsed)
-        root.loadError = strings.t("collectorFailed")
+        root.loadError = root.collectorTimedOut ? strings.t("collectorTimeout") : strings.t("collectorFailed")
+    }
+  }
+
+  // The collector bounds itself, but a wedged process must not skip refreshes
+  // forever. Its worst case is about 45 s, so 60 s is only a real hang.
+  Timer {
+    id: collectWatchdog
+    interval: 2000
+    repeat: true
+    running: collector.running
+    onTriggered: {
+      if (!collector.running || root.collectorTimedOut) return
+      if (!(root.collectorStartedAt > 0)) return
+      if (Date.now() - root.collectorStartedAt < 60000) return
+      root.collectorTimedOut = true
+      root.loadError = strings.t("collectorTimeout")
+      collector.signal(15)
+      collectKillTimer.restart()
+    }
+  }
+
+  Timer {
+    id: collectKillTimer
+    interval: 3000
+    repeat: false
+    onTriggered: {
+      if (collector.running) {
+        collector.running = false
+        root.loading = false
+      }
     }
   }
 

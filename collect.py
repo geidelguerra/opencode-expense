@@ -12,12 +12,14 @@ import json
 import locale
 import math
 import os
+import selectors
 import shutil
 import sqlite3
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, time as dtime, timezone
 
@@ -28,8 +30,16 @@ CONSOLE_EXPORT_URL = "https://opencode.ai/console/api/v2/usage/export?range=90d"
 CONSOLE_BUDGET_URL = "https://opencode.ai/console/api/activity/budgets"
 JSON_CAP = 262144
 CSV_CAP = 2097152
+GO_CAP = 16384
 GO_TIMEOUT = 8
+CSV_TIMEOUT = 20
 STATS_TIMEOUT = 20
+STATS_CAP = 8 * 1024 * 1024
+READ_CHUNK = 65536
+MAX_MODELS = 200
+MAX_CSV_ROWS = 50000
+ALLOWED_HOST = "opencode.ai"
+ALLOWED_PORT = 443
 WINDOW_LABELS = (
     ("rolling", "Rolling (5h)"),
     ("weekly", "Weekly (7d)"),
@@ -42,6 +52,131 @@ try:
     locale.setlocale(locale.LC_TIME, "C")
 except Exception:
     pass
+
+
+def allowed_url(url):
+    """True only for the documented HTTPS origin.
+
+    The collector talks to one host; a redirect or a malformed URL must never
+    hand the bearer token to another one.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except Exception:
+        return False
+    if parsed.scheme != "https":
+        return False
+    if parsed.hostname != ALLOWED_HOST:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port in (None, ALLOWED_PORT)
+
+
+class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse a redirect before urllib forwards the request (and its token)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not allowed_url(newurl):
+            raise urllib.error.URLError("blocked redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+OPENER = urllib.request.build_opener(SameOriginRedirectHandler())
+
+
+def read_capped(response, cap, deadline):
+    """Read a response in chunks, never past the byte cap or the deadline."""
+    chunks = []
+    total = 0
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("deadline exceeded")
+        chunk = response.read(min(READ_CHUNK, cap - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > cap:
+            raise ValueError("response too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def socket_timeout(total_timeout):
+    """No single read may block far past the overall deadline."""
+    return min(2.0, max(0.1, float(total_timeout)))
+
+
+def kill_process(process):
+    try:
+        process.kill()
+    except Exception:
+        pass
+    try:
+        process.wait(timeout=3)
+    except Exception:
+        pass
+
+
+def run_capped(command, timeout, cap):
+    """Run a command with capped stdout and a hard deadline.
+
+    Returns the captured bytes, or None on timeout, overflow, or failure.
+    stderr is discarded because no caller reads it.
+    """
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return None
+
+    deadline = time.monotonic() + timeout
+    selector = selectors.DefaultSelector()
+    chunks = []
+    total = 0
+    failed = False
+    try:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                failed = True
+                break
+            if not selector.select(remaining):
+                failed = True
+                break
+            chunk = os.read(process.stdout.fileno(), READ_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                failed = True
+                break
+            chunks.append(chunk)
+    except Exception:
+        failed = True
+    finally:
+        selector.close()
+
+    if failed:
+        kill_process(process)
+        return None
+
+    try:
+        process.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except Exception:
+        kill_process(process)
+        return None
+    if process.returncode != 0:
+        return None
+    return b"".join(chunks)
 
 
 def month_start_ms():
@@ -215,6 +350,8 @@ def parse_stats(payload):
     raw_models = payload.get("models")
     if isinstance(raw_models, list):
         for entry in raw_models:
+            if len(models) >= MAX_MODELS:
+                break
             normalized = normalize_model(entry)
             if normalized is not None:
                 models.append(normalized)
@@ -231,7 +368,7 @@ def parse_stats(payload):
             as_of = datetime.fromtimestamp(to_ms / 1000, timezone.utc) \
                 .isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
-    return {
+    collected = {
         "month": {
             "label": month_label(),
             "cost": float(cost),
@@ -241,6 +378,9 @@ def parse_stats(payload):
         },
         "models": sort_models(models),
     }
+    if isinstance(raw_models, list) and len(raw_models) > len(models):
+        collected["modelsTotal"] = len(raw_models)
+    return collected
 
 
 def utc_now_iso():
@@ -272,10 +412,14 @@ def next_month_start_iso():
 def console_request(tokens, url, cap, timeout, as_json):
     """GET a Console endpoint with the first key that answers.
 
-    A stale key gets the next one; any other failure stops. The response is
-    capped so a misbehaving endpoint cannot exhaust memory.
+    A stale key gets the next one; any other failure stops. The request has a
+    hard wall-clock deadline and a strict byte cap, so a slow or misbehaving
+    endpoint cannot hold the collector or exhaust memory.
     """
+    if not allowed_url(url):
+        return None
     for token in tokens:
+        deadline = time.monotonic() + timeout
         request = urllib.request.Request(
             url,
             headers={
@@ -285,8 +429,8 @@ def console_request(tokens, url, cap, timeout, as_json):
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                body = response.read(cap)
+            with OPENER.open(request, timeout=socket_timeout(timeout)) as response:
+                body = read_capped(response, cap, deadline)
         except urllib.error.HTTPError as error:
             if error.code in (401, 403, 404) or 500 <= error.code < 600:
                 continue
@@ -347,8 +491,15 @@ def aggregate_console_csv(text, start_day):
         return None
 
     groups = {}
+    other = None
+    all_keys = set()
+    row_count = 0
     totals = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
     for row in reader:
+        row_count += 1
+        if row_count > MAX_CSV_ROWS:
+            break
+
         day = row.get("day") or ""
         if day < start_day:
             continue
@@ -368,18 +519,35 @@ def aggregate_console_csv(text, start_day):
             cost = (as_number(row.get("cost_micro_cents")) or 0) / 100000000.0
 
         key = (provider, model)
+        all_keys.add(key)
         group = groups.get(key)
         if group is None:
-            group = {
-                "id": model,
-                "provider": provider,
-                "variant": "",
-                "steps": 0,
-                "requests": 0,
-                "cost": 0.0,
-                "tokens": token_dict(0, 0, 0, 0, 0),
-            }
-            groups[key] = group
+            # Past the cap, fold the tail into one group so the totals stay
+            # exact without materializing every model.
+            if len(groups) >= MAX_MODELS - 1:
+                group = other
+                if group is None:
+                    group = {
+                        "id": "Other models",
+                        "provider": "",
+                        "variant": "",
+                        "steps": 0,
+                        "requests": 0,
+                        "cost": 0.0,
+                        "tokens": token_dict(0, 0, 0, 0, 0),
+                    }
+                    other = group
+            else:
+                group = {
+                    "id": model,
+                    "provider": provider,
+                    "variant": "",
+                    "steps": 0,
+                    "requests": 0,
+                    "cost": 0.0,
+                    "tokens": token_dict(0, 0, 0, 0, 0),
+                }
+                groups[key] = group
 
         group["cost"] += cost
         group["requests"] += requests
@@ -396,7 +564,10 @@ def aggregate_console_csv(text, start_day):
         totals["cacheRead"] += counts[2]
         totals["cacheWrite"] += counts[3]
 
-    return sort_models(list(groups.values())), totals
+    models = list(groups.values())
+    if other is not None:
+        models.append(other)
+    return sort_models(models), totals, len(all_keys)
 
 
 def collect_console_month(tokens):
@@ -410,13 +581,14 @@ def collect_console_month(tokens):
     month, start_day = normalized
 
     models = []
+    models_total = 0
     models_error = ""
-    text = console_request(tokens, CONSOLE_EXPORT_URL, CSV_CAP, 20, False)
+    text = console_request(tokens, CONSOLE_EXPORT_URL, CSV_CAP, CSV_TIMEOUT, False)
     aggregated = aggregate_console_csv(text, start_day) if text else None
     if aggregated is None:
         models_error = "Model breakdown unavailable"
     else:
-        models, totals = aggregated
+        models, totals, models_total = aggregated
         month["tokens"]["input"] = totals["input"]
         month["tokens"]["output"] = totals["output"]
         month["tokens"]["reasoning"] = 0
@@ -426,7 +598,10 @@ def collect_console_month(tokens):
             month["tokens"]["total"] = (totals["input"] + totals["output"]
                                         + totals["cacheRead"] + totals["cacheWrite"])
 
-    return {"month": month, "models": models, "modelsError": models_error}
+    collected = {"month": month, "models": models, "modelsError": models_error}
+    if models_total > len(models):
+        collected["modelsTotal"] = models_total
+    return collected
 
 
 def candidate_binaries():
@@ -451,19 +626,15 @@ def candidate_binaries():
 def from_stats():
     days = str(date.today().day)
     for binary in candidate_binaries():
-        try:
-            run = subprocess.run(
-                [binary, "stats", "--json", "--days", days],
-                capture_output=True,
-                text=True,
-                timeout=STATS_TIMEOUT,
-            )
-        except Exception:
-            continue
-        if run.returncode != 0:
+        output = run_capped(
+            [binary, "stats", "--json", "--days", days],
+            STATS_TIMEOUT,
+            STATS_CAP,
+        )
+        if output is None:
             continue
         try:
-            payload = json.loads(run.stdout)
+            payload = json.loads(output.decode("utf-8"))
         except Exception:
             continue
         collected = parse_stats(payload)
@@ -495,18 +666,19 @@ def open_database():
 
 def models_from_database(con, table, start):
     if "model" not in {row[1] for row in con.execute("PRAGMA table_info(%s)" % table)}:
-        return []
+        return [], None
     try:
         rows = con.execute(
             "SELECT model, COALESCE(SUM(cost), 0),"
             " COALESCE(SUM(tokens_input), 0), COALESCE(SUM(tokens_output), 0),"
             " COALESCE(SUM(tokens_reasoning), 0), COALESCE(SUM(tokens_cache_read), 0),"
             " COALESCE(SUM(tokens_cache_write), 0), COUNT(*)"
-            " FROM %s WHERE time_created >= ? GROUP BY model" % table,
-            (start,),
+            " FROM %s WHERE time_created >= ? GROUP BY model"
+            " ORDER BY SUM(cost) DESC LIMIT ?" % table,
+            (start, MAX_MODELS),
         ).fetchall()
     except Exception:
-        return []
+        return [], None
 
     groups = {}
     for row in rows:
@@ -536,7 +708,17 @@ def models_from_database(con, table, start):
         group["steps"] += int(row[7] or 0)
         group["requests"] = group["steps"]
 
-    return sort_models(list(groups.values()))
+    models = sort_models(list(groups.values()))
+    models_total = None
+    if len(rows) >= MAX_MODELS:
+        try:
+            models_total = int(con.execute(
+                "SELECT COUNT(DISTINCT model) FROM %s WHERE time_created >= ?" % table,
+                (start,),
+            ).fetchone()[0])
+        except Exception:
+            models_total = None
+    return models, models_total
 
 
 def from_database():
@@ -579,8 +761,8 @@ def from_database():
                 continue
             cost = float(row[1] or 0)
             counts = [int(value or 0) for value in row[2:7]]
-            model_rows = models_from_database(con, table, start)
-            return {
+            model_rows, models_total = models_from_database(con, table, start)
+            collected = {
                 "month": {
                     "label": month_label(),
                     "cost": cost,
@@ -590,6 +772,9 @@ def from_database():
                 },
                 "models": model_rows,
             }
+            if models_total is not None and models_total > len(model_rows):
+                collected["modelsTotal"] = models_total
+            return collected
         # Neither table had rows, but both were readable: a real zero month.
         return {"month": empty_month(month_label()), "models": []}
     finally:
@@ -672,6 +857,9 @@ def parse_reset(value):
 
 
 def fetch_go(token):
+    if not allowed_url(GO_URL):
+        return None
+    deadline = time.monotonic() + GO_TIMEOUT
     request = urllib.request.Request(
         GO_URL,
         headers={
@@ -680,8 +868,8 @@ def fetch_go(token):
             "Accept": "application/json",
         },
     )
-    with urllib.request.urlopen(request, timeout=GO_TIMEOUT) as response:
-        body = response.read(16384)
+    with OPENER.open(request, timeout=socket_timeout(GO_TIMEOUT)) as response:
+        body = read_capped(response, GO_CAP, deadline)
     try:
         payload = json.loads(body)
     except Exception:
@@ -724,24 +912,6 @@ def fetch_go(token):
             }
         )
     return {"limits": limits}
-
-
-def fetch_budget(token):
-    request = urllib.request.Request(
-        BUDGET_URL,
-        headers={
-            "Authorization": "Bearer " + token,
-            "User-Agent": "omarchy-opencode-expense/1.0",
-            "Accept": "application/json",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=GO_TIMEOUT) as response:
-        body = response.read(16384)
-    try:
-        payload = json.loads(body)
-    except Exception:
-        return None
-    return payload if isinstance(payload, list) else None
 
 
 def choose_budget(payload):
@@ -887,30 +1057,33 @@ def main():
             collected = from_database()
 
     ok = collected is not None
+    models_total = 0
     if collected is None:
         month = empty_month(month_label())
         models = []
     else:
         month = collected["month"]
         models = collected["models"]
+        models_total = collected.get("modelsTotal", 0)
 
     budget, budget_error = collect_budget(tokens)
     go, go_error = collect_go(tokens)
 
-    emit(
-        {
-            "ok": ok,
-            "updatedAt": int(time.time() * 1000),
-            "source": source,
-            "month": month,
-            "models": models,
-            "modelsError": models_error,
-            "budget": budget,
-            "budgetError": budget_error,
-            "go": go,
-            "goError": go_error,
-        }
-    )
+    payload = {
+        "ok": ok,
+        "updatedAt": int(time.time() * 1000),
+        "source": source,
+        "month": month,
+        "models": models,
+        "modelsError": models_error,
+        "budget": budget,
+        "budgetError": budget_error,
+        "go": go,
+        "goError": go_error,
+    }
+    if models_total > len(models):
+        payload["modelsTotal"] = models_total
+    emit(payload)
 
 
 if __name__ == "__main__":
