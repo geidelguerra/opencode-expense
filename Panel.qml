@@ -40,8 +40,9 @@ Panel {
   // updatedAt from the collector, in milliseconds since the epoch.
   property double lastUpdatedAt: 0
   property bool lastRunParsed: false
-  // Wall clock for the watchdog, so a hung collector cannot skip refreshes.
-  property double collectorStartedAt: 0
+  // Monotonic-ish ticks for the watchdog, so suspend/resume or an NTP jump
+  // cannot skip a hung collector forever.
+  property int collectorElapsedSec: 0
   property bool collectorTimedOut: false
 
   readonly property var month: root.report && typeof root.report.month === "object" && root.report.month !== null
@@ -335,7 +336,7 @@ Panel {
     root.loading = true
     root.lastRunParsed = false
     root.collectorTimedOut = false
-    root.collectorStartedAt = Date.now()
+    root.collectorElapsedSec = 0
     collector.running = true
   }
 
@@ -402,24 +403,26 @@ Panel {
     }
     onExited: function(exitCode) {
       root.loading = false
-      root.collectorStartedAt = 0
+      root.collectorElapsedSec = 0
       collectKillTimer.stop()
+      collectReapTimer.stop()
       if (exitCode !== 0 && !root.lastRunParsed)
         root.loadError = root.collectorTimedOut ? strings.t("collectorTimeout") : strings.t("collectorFailed")
     }
   }
 
-  // The collector bounds itself, but a wedged process must not skip refreshes
-  // forever. Its worst case is about 45 s, so 60 s is only a real hang.
+  // The collector has a 45 s global budget, so 60 s of ticks is only a real
+  // hang. Ticks do not jump when the machine suspends.
   Timer {
     id: collectWatchdog
-    interval: 2000
+    interval: 1000
     repeat: true
     running: collector.running
     onTriggered: {
-      if (!collector.running || root.collectorTimedOut) return
-      if (!(root.collectorStartedAt > 0)) return
-      if (Date.now() - root.collectorStartedAt < 60000) return
+      if (!collector.running) return
+      root.collectorElapsedSec += 1
+      if (root.collectorTimedOut) return
+      if (root.collectorElapsedSec < 60) return
       root.collectorTimedOut = true
       root.loadError = strings.t("collectorTimeout")
       collector.signal(15)
@@ -430,6 +433,19 @@ Panel {
   Timer {
     id: collectKillTimer
     interval: 3000
+    repeat: false
+    onTriggered: {
+      if (!collector.running) return
+      collector.signal(9)
+      collectReapTimer.restart()
+    }
+  }
+
+  // SIGKILL should end it; this is only the last resort if the process is
+  // somehow still reported running.
+  Timer {
+    id: collectReapTimer
+    interval: 2000
     repeat: false
     onTriggered: {
       if (collector.running) {

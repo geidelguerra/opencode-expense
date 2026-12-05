@@ -14,6 +14,7 @@ import math
 import os
 import selectors
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -38,6 +39,9 @@ STATS_CAP = 8 * 1024 * 1024
 READ_CHUNK = 65536
 MAX_MODELS = 200
 MAX_CSV_ROWS = 50000
+GLOBAL_TIMEOUT = 45
+DEADLINE_ERROR = "Collector deadline reached"
+ALLOWED_SCHEME = "https"
 ALLOWED_HOST = "opencode.ai"
 ALLOWED_PORT = 443
 WINDOW_LABELS = (
@@ -64,7 +68,7 @@ def allowed_url(url):
         parsed = urllib.parse.urlsplit(url)
     except Exception:
         return False
-    if parsed.scheme != "https":
+    if parsed.scheme != ALLOWED_SCHEME:
         return False
     if parsed.hostname != ALLOWED_HOST:
         return False
@@ -89,8 +93,59 @@ class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(SameOriginRedirectHandler())
 
 
+class StageTimeout(Exception):
+    """A stage exceeded its wall-clock slice."""
+
+
+def _stage_alarm(signum, frame):
+    raise StageTimeout("stage deadline exceeded")
+
+
+class stage_deadline:
+    """Interrupt any blocking operation with a real-time interval timer.
+
+    urllib's socket timeout is per recv and resets with every byte, so it
+    cannot enforce a wall-clock limit on its own. SIGALRM interrupts connect,
+    TLS, header parsing, redirect hops, and body reads alike.
+    """
+
+    def __init__(self, seconds):
+        self.seconds = max(0.001, float(seconds))
+        self.previous_handler = None
+        self.previous_timer = None
+
+    def __enter__(self):
+        self.previous_handler = signal.getsignal(signal.SIGALRM)
+        signal.signal(signal.SIGALRM, _stage_alarm)
+        self.previous_timer = signal.setitimer(signal.ITIMER_REAL, self.seconds)
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, self.previous_handler)
+        if self.previous_timer is not None:
+            delay, interval = self.previous_timer
+            if delay > 0 or interval > 0:
+                signal.setitimer(signal.ITIMER_REAL, delay, interval)
+        return False
+
+
+def remaining_time(deadline):
+    return deadline - time.monotonic()
+
+
+def stage_budget(deadline, timeout):
+    left = remaining_time(deadline)
+    if left <= 0:
+        raise StageTimeout("collector deadline exhausted")
+    return min(float(timeout), left)
+
+
 def read_capped(response, cap, deadline):
-    """Read a response in chunks, never past the byte cap or the deadline."""
+    """Read chunks under a byte cap, checking the deadline between reads.
+
+    The caller's stage_deadline itimer is what stops a single blocked read.
+    """
     chunks = []
     total = 0
     while True:
@@ -106,77 +161,106 @@ def read_capped(response, cap, deadline):
     return b"".join(chunks)
 
 
-def socket_timeout(total_timeout):
-    """No single read may block far past the overall deadline."""
-    return min(2.0, max(0.1, float(total_timeout)))
+CURRENT_CHILD_PGID = None
 
 
-def kill_process(process):
+def kill_child_group(pgid):
+    if not pgid:
+        return
     try:
-        process.kill()
+        os.killpg(pgid, signal.SIGKILL)
     except Exception:
         pass
+
+
+def _terminate(signum, frame):
+    # The panel watchdog may stop us mid-run; do not leave opencode/node forked
+    # in their own session behind.
+    kill_child_group(CURRENT_CHILD_PGID)
+    os._exit(0)
+
+
+def install_signal_handlers():
     try:
-        process.wait(timeout=3)
+        signal.signal(signal.SIGTERM, _terminate)
     except Exception:
         pass
 
 
 def run_capped(command, timeout, cap):
-    """Run a command with capped stdout and a hard deadline.
+    """Run a command in its own session with capped stdout and a deadline.
 
-    Returns the captured bytes, or None on timeout, overflow, or failure.
-    stderr is discarded because no caller reads it.
+    Returns (bytes, None) on success, otherwise (None, reason) where reason is
+    "timeout", "cap", or "failed". stderr is discarded because no caller
+    reads it.
     """
+    global CURRENT_CHILD_PGID
+    if timeout <= 0:
+        return None, "timeout"
     try:
         process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
     except Exception:
-        return None
+        return None, "failed"
 
+    pgid = process.pid
+    CURRENT_CHILD_PGID = pgid
     deadline = time.monotonic() + timeout
     selector = selectors.DefaultSelector()
     chunks = []
     total = 0
-    failed = False
+    reason = None
     try:
         selector.register(process.stdout, selectors.EVENT_READ)
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                failed = True
+            left = deadline - time.monotonic()
+            if left <= 0:
+                reason = "timeout"
                 break
-            if not selector.select(remaining):
-                failed = True
+            if not selector.select(left):
+                reason = "timeout"
                 break
             chunk = os.read(process.stdout.fileno(), READ_CHUNK)
             if not chunk:
                 break
             total += len(chunk)
             if total > cap:
-                failed = True
+                reason = "cap"
                 break
             chunks.append(chunk)
     except Exception:
-        failed = True
+        reason = "failed"
     finally:
         selector.close()
 
-    if failed:
-        kill_process(process)
-        return None
+    if reason is not None:
+        kill_child_group(pgid)
+        try:
+            process.wait(timeout=3)
+        except Exception:
+            pass
+        CURRENT_CHILD_PGID = None
+        return None, reason
 
     try:
         process.wait(timeout=max(0.1, deadline - time.monotonic()))
     except Exception:
-        kill_process(process)
-        return None
+        kill_child_group(pgid)
+        try:
+            process.wait(timeout=3)
+        except Exception:
+            pass
+        CURRENT_CHILD_PGID = None
+        return None, "timeout"
+
+    CURRENT_CHILD_PGID = None
     if process.returncode != 0:
-        return None
-    return b"".join(chunks)
+        return None, "failed"
+    return b"".join(chunks), None
 
 
 def month_start_ms():
@@ -346,19 +430,20 @@ def parse_stats(payload):
     if any(value is None for value in counts):
         return None
 
-    models = []
+    normalized_models = []
     raw_models = payload.get("models")
     if isinstance(raw_models, list):
         for entry in raw_models:
-            if len(models) >= MAX_MODELS:
-                break
             normalized = normalize_model(entry)
             if normalized is not None:
-                models.append(normalized)
+                normalized_models.append(normalized)
+
+    models_total = len(normalized_models)
+    models = sort_models(normalized_models)[:MAX_MODELS]
 
     requests = as_count(payload.get("steps"))
     if requests is None:
-        requests = sum(item["requests"] for item in models)
+        requests = sum(item["requests"] for item in normalized_models)
 
     as_of = ""
     stats_range = payload.get("range")
@@ -376,10 +461,10 @@ def parse_stats(payload):
             "asOf": as_of,
             "tokens": token_dict(*counts),
         },
-        "models": sort_models(models),
+        "models": models,
     }
-    if isinstance(raw_models, list) and len(raw_models) > len(models):
-        collected["modelsTotal"] = len(raw_models)
+    if models_total > len(models):
+        collected["modelsTotal"] = models_total
     return collected
 
 
@@ -409,17 +494,25 @@ def next_month_start_iso():
     return "%04d-%02d-01T00:00:00.000Z" % (year, month)
 
 
-def console_request(tokens, url, cap, timeout, as_json):
+def console_request(tokens, url, cap, timeout, as_json, deadline=None):
     """GET a Console endpoint with the first key that answers.
 
-    A stale key gets the next one; any other failure stops. The request has a
-    hard wall-clock deadline and a strict byte cap, so a slow or misbehaving
-    endpoint cannot hold the collector or exhaust memory.
+    A stale key gets the next one; any other failure stops. The whole HTTP
+    operation runs under one real-time itimer and a strict byte cap, so DNS,
+    connect, TLS, headers, redirects, and a trickled body are all bounded.
     """
     if not allowed_url(url):
         return None
-    for token in tokens:
+    if deadline is None:
         deadline = time.monotonic() + timeout
+    try:
+        stage_end = time.monotonic() + stage_budget(deadline, timeout)
+    except StageTimeout:
+        return None
+    for token in tokens:
+        budget = stage_end - time.monotonic()
+        if budget <= 0:
+            return None
         request = urllib.request.Request(
             url,
             headers={
@@ -429,8 +522,9 @@ def console_request(tokens, url, cap, timeout, as_json):
             },
         )
         try:
-            with OPENER.open(request, timeout=socket_timeout(timeout)) as response:
-                body = read_capped(response, cap, deadline)
+            with stage_deadline(budget):
+                with OPENER.open(request, timeout=budget) as response:
+                    body = read_capped(response, cap, stage_end)
         except urllib.error.HTTPError as error:
             if error.code in (401, 403, 404) or 500 <= error.code < 600:
                 continue
@@ -478,7 +572,58 @@ def normalize_console_usage(payload):
     return month, start_day
 
 
+def _console_row(row, start_day):
+    day = row.get("day") or ""
+    if day < start_day:
+        return None
+    provider = row.get("provider") or ""
+    model = row.get("model") or "unknown"
+    requests = int(as_number(row.get("requests")) or 0)
+    counts = [
+        int(as_number(row.get("input_tokens")) or 0),
+        int(as_number(row.get("output_tokens")) or 0),
+        int(as_number(row.get("cache_read_tokens")) or 0),
+        int(as_number(row.get("cache_write_5m_tokens")) or 0)
+        + int(as_number(row.get("cache_write_1h_tokens")) or 0),
+    ]
+    cost = as_number(row.get("cost_usd"))
+    if cost is None:
+        cost = (as_number(row.get("cost_micro_cents")) or 0) / 100000000.0
+    return (provider, model), requests, counts, cost
+
+
+def _new_group(model, provider):
+    return {
+        "id": model,
+        "provider": provider,
+        "variant": "",
+        "steps": 0,
+        "requests": 0,
+        "cost": 0.0,
+        "tokens": token_dict(0, 0, 0, 0, 0),
+    }
+
+
+def _add_row(group, requests, counts, cost):
+    group["cost"] += cost
+    group["requests"] += requests
+    group["steps"] = group["requests"]
+    group["tokens"] = token_dict(
+        group["tokens"]["input"] + counts[0],
+        group["tokens"]["output"] + counts[1],
+        0,
+        group["tokens"]["cacheRead"] + counts[2],
+        group["tokens"]["cacheWrite"] + counts[3],
+    )
+
+
 def aggregate_console_csv(text, start_day):
+    """Aggregate Console CSV rows, keeping the top models by cost.
+
+    The first pass finds the biggest spenders so a model that appears late in
+    the export is still shown. Everything past the cap folds into one group
+    so the token and cost totals stay exact.
+    """
     if not isinstance(text, str) or text.strip() == "":
         return None
 
@@ -490,91 +635,63 @@ def aggregate_console_csv(text, start_day):
     if not reader.fieldnames or not required.issubset(set(reader.fieldnames)):
         return None
 
-    groups = {}
-    other = None
-    all_keys = set()
-    row_count = 0
+    costs = {}
     totals = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+    row_count = 0
+    truncated_rows = False
     for row in reader:
         row_count += 1
         if row_count > MAX_CSV_ROWS:
+            truncated_rows = True
             break
-
-        day = row.get("day") or ""
-        if day < start_day:
+        parsed = _console_row(row, start_day)
+        if parsed is None:
             continue
-
-        provider = row.get("provider") or ""
-        model = row.get("model") or "unknown"
-        requests = int(as_number(row.get("requests")) or 0)
-        counts = [
-            int(as_number(row.get("input_tokens")) or 0),
-            int(as_number(row.get("output_tokens")) or 0),
-            int(as_number(row.get("cache_read_tokens")) or 0),
-            int(as_number(row.get("cache_write_5m_tokens")) or 0)
-            + int(as_number(row.get("cache_write_1h_tokens")) or 0),
-        ]
-        cost = as_number(row.get("cost_usd"))
-        if cost is None:
-            cost = (as_number(row.get("cost_micro_cents")) or 0) / 100000000.0
-
-        key = (provider, model)
-        all_keys.add(key)
-        group = groups.get(key)
-        if group is None:
-            # Past the cap, fold the tail into one group so the totals stay
-            # exact without materializing every model.
-            if len(groups) >= MAX_MODELS - 1:
-                group = other
-                if group is None:
-                    group = {
-                        "id": "Other models",
-                        "provider": "",
-                        "variant": "",
-                        "steps": 0,
-                        "requests": 0,
-                        "cost": 0.0,
-                        "tokens": token_dict(0, 0, 0, 0, 0),
-                    }
-                    other = group
-            else:
-                group = {
-                    "id": model,
-                    "provider": provider,
-                    "variant": "",
-                    "steps": 0,
-                    "requests": 0,
-                    "cost": 0.0,
-                    "tokens": token_dict(0, 0, 0, 0, 0),
-                }
-                groups[key] = group
-
-        group["cost"] += cost
-        group["requests"] += requests
-        group["steps"] = group["requests"]
-        group["tokens"] = token_dict(
-            group["tokens"]["input"] + counts[0],
-            group["tokens"]["output"] + counts[1],
-            0,
-            group["tokens"]["cacheRead"] + counts[2],
-            group["tokens"]["cacheWrite"] + counts[3],
-        )
+        key, requests, counts, cost = parsed
+        costs[key] = costs.get(key, 0.0) + cost
         totals["input"] += counts[0]
         totals["output"] += counts[1]
         totals["cacheRead"] += counts[2]
         totals["cacheWrite"] += counts[3]
 
+    ordered = sorted(costs, key=lambda key: (-costs[key], key))
+    top_keys = set(ordered[:MAX_MODELS])
+    groups = {}
+    other = None
+    row_count = 0
+    for row in csv.DictReader(io.StringIO(text)):
+        row_count += 1
+        if row_count > MAX_CSV_ROWS:
+            break
+        parsed = _console_row(row, start_day)
+        if parsed is None:
+            continue
+        key, requests, counts, cost = parsed
+        if key in top_keys:
+            group = groups.get(key)
+            if group is None:
+                group = _new_group(key[1], key[0])
+                groups[key] = group
+        else:
+            group = other
+            if group is None:
+                group = _new_group("Other models", "")
+                other = group
+        _add_row(group, requests, counts, cost)
+
     models = list(groups.values())
     if other is not None:
         models.append(other)
-    return sort_models(models), totals, len(all_keys)
+    return sort_models(models), totals, len(costs), truncated_rows
 
 
-def collect_console_month(tokens):
+def collect_console_month(tokens, deadline=None):
     if not tokens:
         return None
+    if deadline is None:
+        deadline = time.monotonic() + GLOBAL_TIMEOUT
 
-    payload = console_request(tokens, CONSOLE_USAGE_URL, JSON_CAP, GO_TIMEOUT, True)
+    payload = console_request(tokens, CONSOLE_USAGE_URL, JSON_CAP, GO_TIMEOUT, True, deadline)
     normalized = normalize_console_usage(payload)
     if normalized is None:
         return None
@@ -582,24 +699,31 @@ def collect_console_month(tokens):
 
     models = []
     models_total = 0
+    truncated_rows = False
     models_error = ""
-    text = console_request(tokens, CONSOLE_EXPORT_URL, CSV_CAP, CSV_TIMEOUT, False)
-    aggregated = aggregate_console_csv(text, start_day) if text else None
-    if aggregated is None:
-        models_error = "Model breakdown unavailable"
+    if remaining_time(deadline) <= 0:
+        models_error = DEADLINE_ERROR
     else:
-        models, totals, models_total = aggregated
-        month["tokens"]["input"] = totals["input"]
-        month["tokens"]["output"] = totals["output"]
-        month["tokens"]["reasoning"] = 0
-        month["tokens"]["cacheRead"] = totals["cacheRead"]
-        month["tokens"]["cacheWrite"] = totals["cacheWrite"]
-        if month["tokens"]["total"] <= 0:
-            month["tokens"]["total"] = (totals["input"] + totals["output"]
-                                        + totals["cacheRead"] + totals["cacheWrite"])
+        text = console_request(tokens, CONSOLE_EXPORT_URL, CSV_CAP, CSV_TIMEOUT, False, deadline)
+        aggregated = aggregate_console_csv(text, start_day) if text else None
+        if aggregated is None:
+            models_error = (DEADLINE_ERROR if remaining_time(deadline) <= 0
+                            else "Model breakdown unavailable")
+        else:
+            models, totals, models_total, truncated_rows = aggregated
+            month["tokens"]["input"] = totals["input"]
+            month["tokens"]["output"] = totals["output"]
+            month["tokens"]["reasoning"] = 0
+            month["tokens"]["cacheRead"] = totals["cacheRead"]
+            month["tokens"]["cacheWrite"] = totals["cacheWrite"]
+            if month["tokens"]["total"] <= 0:
+                month["tokens"]["total"] = (totals["input"] + totals["output"]
+                                            + totals["cacheRead"] + totals["cacheWrite"])
+            if truncated_rows:
+                models_error = "Model breakdown truncated"
 
     collected = {"month": month, "models": models, "modelsError": models_error}
-    if models_total > len(models):
+    if models_total > len(models) and not truncated_rows:
         collected["modelsTotal"] = models_total
     return collected
 
@@ -623,14 +747,27 @@ def candidate_binaries():
     return result
 
 
-def from_stats():
+def from_stats(deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + GLOBAL_TIMEOUT
     days = str(date.today().day)
+    seen = set()
     for binary in candidate_binaries():
-        output = run_capped(
+        real = os.path.realpath(binary)
+        if real in seen:
+            continue
+        seen.add(real)
+        left = remaining_time(deadline)
+        if left <= 0:
+            return None
+        output, reason = run_capped(
             [binary, "stats", "--json", "--days", days],
-            STATS_TIMEOUT,
+            min(STATS_TIMEOUT, left),
             STATS_CAP,
         )
+        if reason == "timeout":
+            # A hanging wrapper will hang its siblings too; stop here.
+            return None
         if output is None:
             continue
         try:
@@ -652,12 +789,18 @@ def database_path():
     return os.path.join(base, "opencode", "opencode.db")
 
 
-def open_database():
+def open_database(deadline=None):
     path = database_path()
     if not os.path.isfile(path):
         return None
+    timeout = 3.0
+    if deadline is not None:
+        left = remaining_time(deadline)
+        if left <= 0:
+            return None
+        timeout = min(3.0, left)
     try:
-        con = sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=3)
+        con = sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=timeout)
         con.execute("PRAGMA query_only = ON")
         return con
     except Exception:
@@ -666,7 +809,7 @@ def open_database():
 
 def models_from_database(con, table, start):
     if "model" not in {row[1] for row in con.execute("PRAGMA table_info(%s)" % table)}:
-        return [], None
+        return []
     try:
         rows = con.execute(
             "SELECT model, COALESCE(SUM(cost), 0),"
@@ -678,7 +821,7 @@ def models_from_database(con, table, start):
             (start, MAX_MODELS),
         ).fetchall()
     except Exception:
-        return [], None
+        return []
 
     groups = {}
     for row in rows:
@@ -708,25 +851,26 @@ def models_from_database(con, table, start):
         group["steps"] += int(row[7] or 0)
         group["requests"] = group["steps"]
 
-    models = sort_models(list(groups.values()))
-    models_total = None
-    if len(rows) >= MAX_MODELS:
-        try:
-            models_total = int(con.execute(
-                "SELECT COUNT(DISTINCT model) FROM %s WHERE time_created >= ?" % table,
-                (start,),
-            ).fetchone()[0])
-        except Exception:
-            models_total = None
-    return models, models_total
+    # The SQL LIMIT bounds the grouped rows. We deliberately do not report a
+    # modelsTotal: parsed model keys can merge raw rows, so any cheap count
+    # would be a guess. The panel falls back to the list length instead.
+    return sort_models(list(groups.values()))
 
 
-def from_database():
+def from_database(deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + GLOBAL_TIMEOUT
+    if remaining_time(deadline) <= 0:
+        return None
     start = month_start_ms()
-    con = open_database()
+    con = open_database(deadline)
     if con is None:
         return None
     try:
+        con.set_progress_handler(
+            lambda: 1 if time.monotonic() >= deadline else 0,
+            1000,
+        )
         needed = {
             "time_created",
             "cost",
@@ -737,9 +881,13 @@ def from_database():
             "tokens_cache_write",
         }
         for table in ("session_v2", "session"):
+            if remaining_time(deadline) <= 0:
+                return None
             try:
                 columns = {row[1] for row in con.execute("PRAGMA table_info(%s)" % table)}
             except Exception:
+                if remaining_time(deadline) <= 0:
+                    return None
                 continue
             if not needed.issubset(columns):
                 continue
@@ -753,6 +901,8 @@ def from_database():
                     (start,),
                 ).fetchone()
             except Exception:
+                if remaining_time(deadline) <= 0:
+                    return None
                 continue
             if not row:
                 continue
@@ -761,20 +911,22 @@ def from_database():
                 continue
             cost = float(row[1] or 0)
             counts = [int(value or 0) for value in row[2:7]]
-            model_rows, models_total = models_from_database(con, table, start)
+            model_rows = models_from_database(con, table, start)
             collected = {
                 "month": {
                     "label": month_label(),
                     "cost": cost,
-                    "requests": sum(item["requests"] for item in model_rows),
+                    "requests": int(row[0]),
                     "asOf": utc_now_iso(),
                     "tokens": token_dict(*counts),
                 },
                 "models": model_rows,
             }
-            if models_total is not None and models_total > len(model_rows):
-                collected["modelsTotal"] = models_total
+            if remaining_time(deadline) <= 0:
+                collected["modelsError"] = DEADLINE_ERROR
             return collected
+        if remaining_time(deadline) <= 0:
+            return None
         # Neither table had rows, but both were readable: a real zero month.
         return {"month": empty_month(month_label()), "models": []}
     finally:
@@ -856,10 +1008,13 @@ def parse_reset(value):
         return False
 
 
-def fetch_go(token):
+def fetch_go(token, deadline=None):
     if not allowed_url(GO_URL):
         return None
-    deadline = time.monotonic() + GO_TIMEOUT
+    if deadline is None:
+        deadline = time.monotonic() + GO_TIMEOUT
+    budget = stage_budget(deadline, GO_TIMEOUT)
+    stage_end = time.monotonic() + budget
     request = urllib.request.Request(
         GO_URL,
         headers={
@@ -868,8 +1023,9 @@ def fetch_go(token):
             "Accept": "application/json",
         },
     )
-    with OPENER.open(request, timeout=socket_timeout(GO_TIMEOUT)) as response:
-        body = read_capped(response, GO_CAP, deadline)
+    with stage_deadline(budget):
+        with OPENER.open(request, timeout=budget) as response:
+            body = read_capped(response, GO_CAP, stage_end)
     try:
         payload = json.loads(body)
     except Exception:
@@ -989,72 +1145,94 @@ def normalize_activity_budget(payload):
     }
 
 
-def collect_budget(tokens):
+def collect_budget(tokens, deadline=None):
     if not tokens:
         return None, ""
+    if deadline is None:
+        deadline = time.monotonic() + GLOBAL_TIMEOUT
+    if remaining_time(deadline) <= 0:
+        return None, DEADLINE_ERROR
 
     saw_valid_response = False
 
-    payload = console_request(tokens, CONSOLE_BUDGET_URL, JSON_CAP, GO_TIMEOUT, True)
+    payload = console_request(tokens, CONSOLE_BUDGET_URL, JSON_CAP, GO_TIMEOUT, True, deadline)
     if isinstance(payload, dict):
         saw_valid_response = True
         budget = normalize_activity_budget(payload)
         if budget is not None:
             return budget, ""
 
+    if remaining_time(deadline) <= 0:
+        return None, DEADLINE_ERROR
+
     # The older policy list carries resetsAt itself and answers when the
     # activity endpoint cannot.
-    payload = console_request(tokens, BUDGET_URL, JSON_CAP, GO_TIMEOUT, True)
+    payload = console_request(tokens, BUDGET_URL, JSON_CAP, GO_TIMEOUT, True, deadline)
     if isinstance(payload, list):
         saw_valid_response = True
         budget = choose_budget(payload)
         if budget is not None:
             return budget, ""
 
+    if remaining_time(deadline) <= 0:
+        return None, DEADLINE_ERROR
     if saw_valid_response:
         # A valid answer with no budget: there is simply none set.
         return None, ""
     return None, "Budget unavailable"
 
 
-def collect_go(tokens):
+def collect_go(tokens, deadline=None):
     if not tokens:
         return None, "No OpenCode Go key"
+    if deadline is None:
+        deadline = time.monotonic() + GLOBAL_TIMEOUT
 
     for token in tokens:
+        if remaining_time(deadline) <= 0:
+            return None, DEADLINE_ERROR
         try:
-            usage = fetch_go(token)
+            usage = fetch_go(token, deadline)
         except urllib.error.HTTPError as error:
             if error.code in (401, 403):
                 # A stale source: let the next candidate answer once.
                 continue
             return None, "Go limits unavailable"
         except Exception:
+            if remaining_time(deadline) <= 0:
+                return None, DEADLINE_ERROR
             return None, "Go limits unavailable"
         if usage is None:
             return None, "Go limits unavailable"
         return usage, ""
-
+    if remaining_time(deadline) <= 0:
+        return None, DEADLINE_ERROR
     return None, "Go limits unavailable"
 
 
 def main():
+    deadline = time.monotonic() + GLOBAL_TIMEOUT
+    install_signal_handlers()
     tokens = credential_tokens()
 
     # The Console's own month is authoritative; the local files only stand in
     # when it cannot be reached at all. OPENCODE_EXPENSE_SOURCE=local is a
     # testing hook that skips the Console month.
     force_local = os.environ.get("OPENCODE_EXPENSE_SOURCE", "").strip().lower() == "local"
-    collected = None if force_local else collect_console_month(tokens)
-    source = "console"
+    collected = None
+    if not force_local and remaining_time(deadline) > 0:
+        collected = collect_console_month(tokens, deadline)
+    source = "console" if collected is not None else "local"
+    if collected is None and remaining_time(deadline) > 0:
+        collected = from_stats(deadline)
+        if collected is None and remaining_time(deadline) > 0:
+            collected = from_database(deadline)
+
     models_error = ""
     if collected is not None:
         models_error = collected.get("modelsError", "")
-    else:
-        source = "local"
-        collected = from_stats()
-        if collected is None:
-            collected = from_database()
+    elif remaining_time(deadline) <= 0:
+        models_error = DEADLINE_ERROR
 
     ok = collected is not None
     models_total = 0
@@ -1066,8 +1244,8 @@ def main():
         models = collected["models"]
         models_total = collected.get("modelsTotal", 0)
 
-    budget, budget_error = collect_budget(tokens)
-    go, go_error = collect_go(tokens)
+    budget, budget_error = collect_budget(tokens, deadline)
+    go, go_error = collect_go(tokens, deadline)
 
     payload = {
         "ok": ok,
