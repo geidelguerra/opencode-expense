@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.7] - 2026-12-17
+### Fixed
+- Avoid double-counting the cost label width on Omarchy 4.6+ where `BarIconButton` already widens `fixedWidth` by `labelExtent`, keeping the Omarchy 4.5 fallback.
+
 ## [1.0.6] - 2026-12-05
 ### Security
 - Model identifiers from SQLite, `opencode stats`, and the Console CSV are capped at 2 KB raw and 128 characters per field, with control characters removed. Oversized DB values group under `unknown` using a BLOB-length check that an early NUL cannot bypass.
@@ -56,7 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Configurable refresh interval (30–3600 seconds), plus refresh on open and on demand.
 - Keyboard-driven panel: arrows scroll, `r` refreshes, `Esc` closes.
 
-[Unreleased]: https://github.com/geidelguerra/opencode-expense/compare/v1.0.6...HEAD
+[Unreleased]: https://github.com/geidelguerra/opencode-expense/compare/v1.0.7...HEAD
+[1.0.7]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.7
 [1.0.6]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.6
 [1.0.5]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.5
 [1.0.4]: https://github.com/geidelguerra/opencode-expense/releases/tag/v1.0.4

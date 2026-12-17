@@ -497,7 +497,8 @@ Panel {
     }
     labelText: button.vertical ? "" : (root.hasMonth ? root.formatCost(root.monthCost) : "$—")
     // The glyph, the label, and the button's own horizontal margins.
-    slotSize: button.vertical ? Style.bar.iconSlot
+    slotSize: button.vertical || ("labelExtent" in button)
+      ? Style.bar.iconSlot
       : Math.ceil(costMetrics.advanceWidth) + Style.bar.iconCanvas + Style.space(4) + Style.space(17)
     tooltipText: root.barTooltip()
     active: root.budgetAlarming
